@@ -17,7 +17,7 @@ vi.mock("../src/session", () => ({
 }));
 
 vi.mock("../src/utils/crypto", () => ({
-  verifyEvent: vi.fn(() => true),
+  verifyEventLegacy: vi.fn(() => true),
 }));
 
 vi.mock("../src/utils/randomId", () => ({

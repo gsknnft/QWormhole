@@ -3,6 +3,17 @@ import path from "node:path";
 
 export default defineConfig({
   test: {
+    // `root` pins every other path to THIS package. Without it, `dir: "src"`
+    // and `include` both resolve against the CWD, so invoking this config from
+    // the repo root pointed them at <repo>/src and collected 7,470 files from
+    // the whole monorepo instead of this package's ~36. Correct under
+    // `pnpm --filter`, catastrophic from anywhere else.
+    root: __dirname,
+    dir: "test",
+    include: ["**/*.test.ts"],
+    exclude: ["**/node_modules/**", "**/dist/**"],
+    environment: "node",
+    globals: true,
     mockReset: true,
     // Test timeouts to prevent hanging
     testTimeout: 30000,

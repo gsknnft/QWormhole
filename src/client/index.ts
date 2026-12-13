@@ -106,7 +106,7 @@ export class QWormholeClient<TMessage = Buffer> extends TypedEventEmitter<
     this.peerIsNative = this.options.peerIsNative ?? false;
     this.entropyMetrics = this.options.entropyMetrics ?? { negIndex: 0.5 };
     if (this.options.framing === "length-prefixed") {
-      this.outboundFramer = new BatchFramer();
+      this.outboundFramer = new BatchFramer({ socketByteBudget: this.options.socketByteBudget });
       if (!this.options.disableFlowController) {
         this.flowController = createFlowController(this.entropyMetrics, {
           peerIsNative: this.peerIsNative,
@@ -461,6 +461,7 @@ export class QWormholeClient<TMessage = Buffer> extends TypedEventEmitter<
       coherence: secured.coherence ?? undefined,
       disableFlowController: secured.disableFlowController ?? false,
       flowFastPath: secured.flowFastPath ?? false,
+      socketByteBudget: secured.socketByteBudget ?? false,
     };
   }
 

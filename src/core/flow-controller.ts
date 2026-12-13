@@ -430,10 +430,15 @@ export class FlowController extends TypedEventEmitter<FlowControllerEvents> {
 
   // Diagnostics
   private totalFlushes = 0;
+  // Independent of snapshot resets so a reset during a socket drain cannot
+  // cause a second sample for the same framer event.
+  private reportedFlushes = 0;
+  private reservationDelayMs = 0;
   private totalBytes = 0;
   private sliceHistory: Array<{ timestamp: number; size: number }> = [];
   private flushHistory: Array<{ timestamp: number; bytes: number; frames: number }> = [];
-  private backpressureHistory: number[] = [];
+  private flushSequence = 0;
+  private backpressureHistory: Array<{ timestamp: number; flush: number }> = [];
   private flushHistoryCursor = 0;
   private backpressureHistoryCursor = 0;
 
@@ -759,18 +764,19 @@ export class FlowController extends TypedEventEmitter<FlowControllerEvents> {
       await this.delay(delayMs);
     }
 
-    await framer.flushBatch();
-
-    this.handlePostFlushTelemetry(frameCount, projectedBytes, delayMs);
-
-    this.totalFlushes++;
-    this.totalBytes += projectedBytes;
-
-    this.emit("flush", {
-      sliceSize: this.sliceSize,
-      bytes: projectedBytes,
-      delayMs,
-    });
+    const before = this.reportedFlushes;
+    // BatchFramer emits flush synchronously when taking a batch. A draining
+    // socket can instead flush from its drain callback before this resolves.
+    this.reservationDelayMs = delayMs;
+    try {
+      await framer.flushBatch();
+    } finally {
+      this.reservationDelayMs = 0;
+    }
+    // Standalone callers need not wire the framer's flush event.
+    if (before === this.reportedFlushes) {
+      this.recordFlush(frameCount, projectedBytes, delayMs);
+    }
   }
 
   /**
@@ -853,8 +859,17 @@ export class FlowController extends TypedEventEmitter<FlowControllerEvents> {
    * Ingest metrics from an external framer flush (buffers/bytes) to feed adaptive state.
    */
   handleFlushMetrics(bufferCount: number, bytes: number): void {
-    // Treat bufferCount as frameCount for adaptive purposes
-    this.handlePostFlushTelemetry(bufferCount, bytes, 0);
+    this.reportedFlushes++;
+    const delayMs = this.reservationDelayMs;
+    this.reservationDelayMs = 0;
+    this.recordFlush(bufferCount, bytes, delayMs);
+  }
+
+  private recordFlush(bufferCount: number, bytes: number, delayMs: number): void {
+    this.handlePostFlushTelemetry(bufferCount, bytes, delayMs);
+    this.totalFlushes++;
+    this.totalBytes += bytes;
+    this.emit("flush", { sliceSize: this.sliceSize, bytes, delayMs });
   }
 
   /**
@@ -987,7 +1002,11 @@ export class FlowController extends TypedEventEmitter<FlowControllerEvents> {
       ? computeTransportCoherence({
           sliceHistory: this.sliceHistory.slice(-32),
           flushHistory: flushHistory.slice(-64),
-          backpressureHistory: backpressureHistory.slice(-64),
+          // Match the last 64 flushes even when several share one millisecond.
+          // Pressure during startup remains visible until a full window elapses.
+          backpressureHistory: backpressureHistory.slice(-64)
+            .filter(event => event.flush > this.flushSequence - 64)
+            .map(event => event.timestamp),
           eluIdleRatioAvg: this.adaptive?.state.eluIdleRatioAvg,
           gcPauseMaxMs: this.adaptive?.state.gcPauseMaxMs,
           payloadEntropy: negentropic.entropy,
@@ -1012,7 +1031,7 @@ export class FlowController extends TypedEventEmitter<FlowControllerEvents> {
       sliceHistory: this.sliceHistory.slice(-10), // Last 10 changes
       flushHistory: TRANSPORT_COHERENCE_ENABLED ? flushHistory.slice(-16) : [],
       backpressureHistory: TRANSPORT_COHERENCE_ENABLED
-        ? backpressureHistory.slice(-16)
+        ? backpressureHistory.slice(-16).map(event => event.timestamp)
         : [],
       adaptive: this.adaptive
         ? {
@@ -1045,6 +1064,7 @@ export class FlowController extends TypedEventEmitter<FlowControllerEvents> {
         size: this.sliceSize,
       },
     ];
+    this.flushSequence = 0;
     this.flushHistory = [];
     this.backpressureHistory = [];
     this.flushHistoryCursor = 0;
@@ -1267,6 +1287,7 @@ export class FlowController extends TypedEventEmitter<FlowControllerEvents> {
     bytes: number;
     frames: number;
   }): void {
+    this.flushSequence++;
     if (this.flushHistory.length < 128) {
       this.flushHistory.push(sample);
       return;
@@ -1276,11 +1297,12 @@ export class FlowController extends TypedEventEmitter<FlowControllerEvents> {
   }
 
   private recordBackpressureSample(timestamp: number): void {
+    const event = { timestamp, flush: this.flushSequence };
     if (this.backpressureHistory.length < 128) {
-      this.backpressureHistory.push(timestamp);
+      this.backpressureHistory.push(event);
       return;
     }
-    this.backpressureHistory[this.backpressureHistoryCursor] = timestamp;
+    this.backpressureHistory[this.backpressureHistoryCursor] = event;
     this.backpressureHistoryCursor = (this.backpressureHistoryCursor + 1) % 128;
   }
 
@@ -1298,7 +1320,7 @@ export class FlowController extends TypedEventEmitter<FlowControllerEvents> {
     ];
   }
 
-  private getOrderedBackpressureHistory(): number[] {
+  private getOrderedBackpressureHistory() {
     if (this.backpressureHistory.length < 128) {
       return this.backpressureHistory;
     }

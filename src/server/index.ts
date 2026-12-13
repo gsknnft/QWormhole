@@ -442,7 +442,7 @@ export class QWormholeServer<TMessage = Buffer> extends TypedEventEmitter<
     const disableFlow = this.options.disableFlowController === true;
     const outboundFramer =
       this.options.framing === "length-prefixed"
-        ? new BatchFramer()
+        ? new BatchFramer({ socketByteBudget: this.options.socketByteBudget })
         : undefined;
     outboundFramer?.attachSocket(socket);
     const flowController = outboundFramer
@@ -740,6 +740,7 @@ export class QWormholeServer<TMessage = Buffer> extends TypedEventEmitter<
       coherence: secured.coherence ?? undefined,
       disableFlowController: secured.disableFlowController ?? false,
       flowFastPath: secured.flowFastPath ?? false,
+      socketByteBudget: secured.socketByteBudget ?? false,
     };
   }
 

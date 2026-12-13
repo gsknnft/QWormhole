@@ -46,13 +46,16 @@ const createTestPolicy = (
 
 describe("TokenBucket", () => {
   it("allows immediate send when tokens available", () => {
-    const bucket = new TokenBucket(1000, 500);
-
-    const delay = bucket.reserve(100);
-    expect(delay).toBe(0);
-    // Check that tokens were deducted (allow small timing variance due to refill)
-    expect(bucket.availableTokens).toBeGreaterThanOrEqual(399);
-    expect(bucket.availableTokens).toBeLessThanOrEqual(401);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(1000);
+    try {
+      const bucket = new TokenBucket(1000, 500);
+      expect(bucket.reserve(100)).toBe(0);
+      expect(bucket.availableTokens).toBe(400);
+      clock.mockReturnValue(1002);
+      expect(bucket.availableTokens).toBe(402);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it("returns delay when tokens exhausted", () => {

@@ -1,3 +1,7 @@
 packages:
   - "src/console"
   - "bench-visualization"
+
+# Same as the root workspace: pnpm 11 defaults verifyDepsBeforeRun to "install", which tries to
+# purge the node_modules the root workspace created and hangs on a confirm prompt without a TTY.
+verifyDepsBeforeRun: false

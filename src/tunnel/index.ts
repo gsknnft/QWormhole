@@ -27,7 +27,10 @@ import {
 } from "../session";
 
 import { PeerRegistry } from "../registry";
-import { verifyEvent } from "../utils/crypto";
+// Legacy raw-JSON scheme: this is a live wire format with deployed peers, so
+// it cannot switch to the canonical protocol verifier without a coordinated
+// version bump. Named explicitly so the scheme is greppable.
+import { verifyEventLegacy } from "../utils/crypto";
 
 import { Base64String, sovereignHash } from "../utils/randomId";
 
@@ -144,7 +147,7 @@ export class SovereignTunnel implements Tunnel {
     // Verify signature if present
     if (event.signature) {
       const { signature, ...evtData } = event;
-      const isValid = verifyEvent(evtData, signature, peer.ed25519PublicKey);
+      const isValid = verifyEventLegacy(evtData, signature, peer.ed25519PublicKey);
       if (!isValid) {
         console.error(`Invalid signature on handshake from ${event.origin}`);
         return null;

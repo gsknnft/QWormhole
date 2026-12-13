@@ -10,10 +10,10 @@
     ".": {
       "types": "./dist/types/index.d.ts",
       "import": "./dist/index.js",
-      "require": "./dist/index.js"
+      "require": "./dist/index.cjs"
     },
     "./index.js": "./dist/index.js",
-    "./index.cjs": "./dist/index.js",
+    "./index.cjs": "./dist/index.cjs",
     "./index.mjs": "./dist/index.js",
     "./types": "./dist/types/index.d.ts",
     "./browser": {
@@ -42,7 +42,6 @@
     "node": ">=20.0.0",
     "pnpm": ">=10.0.0"
   },
-  "packageManager": "pnpm@10.24.0",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/gsknnft/QWormhole.git"
@@ -81,6 +80,7 @@
     "app:idev": "cd ./app && pnpm install && pnpm dev:console",
     "test:native": "vitest run test/native.smoke.test.ts",
     "bench": "tsx scripts/bench.ts",
+    "validate:two-node": "tsx scripts/two-node-validation.ts",
     "bench2": "tsx scripts/benchv1.ts",
     "bench:writev": "tsx scripts/bench-writev.ts",
     "test:kcp": "tsx scripts/dev/kcp-mux-test.ts",
@@ -146,29 +146,29 @@
     "arrowParens": "avoid"
   },
   "devDependencies": {
-    "@arethetypeswrong/cli": "^0.17.3",
-    "@eslint/js": "^9.39.1",
+    "@arethetypeswrong/cli": "^0.17.4",
+    "@eslint/js": "^9.39.5",
     "@types/bindings": "^1.5.5",
     "@types/multicast-dns": "7.2.4",
-    "@types/node": "^24.10.1",
+    "@types/node": "^24.12.2",
     "@types/ws": "^8.18.1",
-    "@vitest/coverage-v8": "^4.1.8",
-    "eslint": "^9.39.1",
-    "fast-check": "^4.3.0",
+    "@vitest/coverage-v8": "^4.1.11",
+    "eslint": "^10.10.0",
+    "fast-check": "^4.5.3",
     "node-addon-api": "8.5.0",
     "node-gyp": "12.2.0",
     "node-gyp-build": "4.8.4",
     "prebuildify": "6.0.1",
-    "prettier": "^3.5.3",
+    "prettier": "^3.9.5",
     "ts-node": "^10.9.2",
     "tsup": "^8.5.1",
-    "tsx": "^4.16.5",
+    "tsx": "^4.21.0",
     "typescript": "^6.0.3",
-    "typescript-eslint": "^8.46.4",
+    "typescript-eslint": "^8.67.0",
     "uWebSockets.js": "github:uNetworking/uWebSockets.js#v20.58.0",
-    "vite": "7.2.4",
-    "vitest": "^4.1.8",
-    "zod": "^4.1.13"
+    "vite": "8.0.16",
+    "vitest": "^4.1.11",
+    "zod": "^4.3.6"
   },
   "publishConfig": {
     "access": "public"
@@ -177,7 +177,7 @@
     "@rollup/rollup-linux-x64-gnu": "4.53.3"
   },
   "dependencies": {
-    "@gsknnft/coherence": "0.2.1",
+    "@gsknnft/coherence": "0.5.0",
     "@tensorflow/tfjs": "4.22.0",
     "bindings": "^1.5.0",
     "cbor": "^10.0.11",
@@ -185,6 +185,6 @@
     "multicast-dns-service-types": "1.1.0",
     "tweetnacl": "^1.0.3",
     "tweetnacl-util": "^0.15.1",
-    "ws": "^8.18.3"
+    "ws": "^8.21.3"
   }
 }

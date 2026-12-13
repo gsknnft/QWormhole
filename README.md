@@ -437,8 +437,97 @@ Benchmarks:
   ```
 
   This keeps `bench:core:report` free of hot-path sampling overhead by default. Use the env flag only when explicitly studying structural transport behavior (`tSNI` / `tSPI` / `tMeta`).
+  FlowController scores up to 64 pressure events from the latest 64 flushes.
+  Each event expires after 64 subsequent flushes, even if several share a timestamp.
+  Idle time alone does not advance this window. The raw event count and recent
+  timestamp history remain available until diagnostics reset (history is bounded).
+  Run `vitest run test/transport-recovery.test.ts` from this package to check TCP
+  frame ordering and policy recovery under controlled pressure.
+
   The `bench:core:structure` script sets that flag for you and writes to
   `data/core_diagnostics.structure.*` so raw and structural runs stay separate.
+
+### TCP early warning experiment
+
+From this package in the monorepo, with the sibling Coherence checkout present,
+run this PowerShell command to compare five signals on identical recorded traces.
+
+```powershell
+$env:QW_EARLY_WARNING = '1'
+node ../../node_modules/vitest/vitest.mjs run test/early-warning.test.ts --silent=false --reporter verbose
+```
+
+Each run captures six calibration connections, then 16 held-out healthy and
+16 paused-reader connections. Each flush contains eight 1 KiB framed messages
+or a repeating mix of four, eight, six and ten. The reader pauses after
+96 to 159 successful flushes. The first backpressure event restarts it.
+The test rejects mislabeled traces and checks frame sequence and size.
+
+Scoring happens offline. Every detector sees a trailing window of 32 completed
+flushes. The triggering write is excluded. The threshold is the 95th percentile
+of nonoverlapping 16-score block maxima on calibration connections. Only a
+strict exceedance in the final 16 scores counts as a hit. Healthy alerts count
+blocks, not connections. Earlier alerts on stressed connections are separate.
+
+- Queue depth uses the final socket writable length. Timing variation uses
+  the coefficient of variation of 31 sender-side flush intervals.
+- Transport persistence uses QWormhole's transportSPI from flush history
+  alone. Unavailable runtime and payload inputs use the function defaults.
+- Spectral rise and loss use opposite directions of the sibling Coherence
+  package's spectral negentropy on the same 31 intervals.
+- Lead times are conditional on hits and exclude detector time. Compute
+  timings use prebuilt windows. The harness measures local write pressure,
+  not packet loss, application RTT or congestion on a remote path.
+
+### TCP flow policy comparison
+
+Run from this package in PowerShell with the workspace dependencies installed.
+
+```powershell
+$env:QW_COMPARE = '1'
+node ../../node_modules/vitest/vitest.mjs run test/flow-comparison.test.ts --silent=false --reporter verbose
+```
+
+This opt-in test compares a fixed 16-frame slice, guarded adaptation, and
+guarded adaptation with the enforcing coherence adapter (20 ms update minimum).
+Transport sampling is on for all three. Each run sends 32 rounds of 512 ordered
+1 KiB payloads over TCP loopback with a requested 50 ms receiver pause during
+round 13. The sender waits for each round to arrive before starting the next.
+The test checks every payload, event counts and controller activation.
+After a warmup per mode it runs all six mode orderings and reports medians.
+
+Set `$env:QW_COMPARE_BUDGET = '1'` to replace the governed run with guarded
+adaptation plus `socketByteBudget: true`. This experimental client/server option
+is off by default. It applies to outbound length-prefixed TCP framing. It
+targets the socket writable high-water mark minus already queued bytes and
+keeps frames intact. A drain taking at least 8 ms halves the target for the
+next eight batches. Frame and byte caps still apply, allowing an oversized
+first frame to make progress.
+
+The benchmark reports `excessPct` as the percentage by which attempted framed
+bytes exceed the expected length-prefixed stream. A partial write can put
+unsent data back in the queue. After delivery, the benchmark checks that
+`totalBytes - requeuedBytes` equals framed stream size across the whole run.
+These counters do not measure retransmission on the network.
+
+For repeated receiver stalls set `$env:QW_COMPARE_SLOW = '1'` before running
+the command. This pauses the reader for a requested 20 ms every fourth round
+starting at round three (eight pauses total). Set `$env:QW_COMPARE_BYTES` to
+`256`, `1024` (default), `4096` or `mixed` (cycle all three). Frame count stays fixed, so compare modes
+within a payload size. These pauses occur on loopback and do not emulate WAN loss.
+
+- `cuts`, `expansions` and `adjustments` count slice changes caused by socket
+  pressure, drain and periodic adaptation respectively. A partial socket write
+  and its requeued suffix count as one pressure event.
+- `fps` includes the pause. `activeFps` subtracts the observed pause duration,
+  which can overlap sending. Neither number is a raw link capacity.
+- p95 and p99 measure enqueue to receive in milliseconds outside paused
+  rounds. Catchup is the longest time from resume to round completion in each run.
+- CPU includes sender and receiver. RSS growth samples the shared process at
+  round boundaries and is sensitive to allocator reuse and garbage collection.
+- Policy names are observed. A guarded-only result does not test the
+  throughput regime. This harness uses FlowController and BatchFramer directly,
+  without a remote network, full client handshake or application traffic.
 
 - **Latest reproducible raw-core snapshot (2026-02-27, Windows 11, Node 24.x):**
 

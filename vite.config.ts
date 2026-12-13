@@ -67,7 +67,17 @@ export default defineConfig({
       formats: ["es", "cjs"],
       fileName: format => (format === "es" ? "index.js" : "index.cjs"),
     },
-    rollupOptions: {
+    rolldownOptions: {
+      platform: "node",
+      output: {
+        // Native binding loaders use Node globals that ESM does not supply.
+        banner: chunk => chunk.fileName.endsWith(".cjs") ? "" : [
+          'import { fileURLToPath as qwFilePath } from "node:url";',
+          'import { dirname as qwDirname } from "node:path";',
+          'const __filename = qwFilePath(import.meta.url);',
+          'const __dirname = qwDirname(__filename);',
+        ].join("\n"),
+      },
       external: [...externalDeps, ...tsPaths],
     },
   },

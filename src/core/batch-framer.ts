@@ -10,8 +10,8 @@
  */
 
 import net from "node:net";
-import { TypedEventEmitter } from "../utils/typedEmitter";
 import type { QWormholeSocketLike } from "../types/types";
+import { TypedEventEmitter } from "../utils/typedEmitter";
 
 const HEADER_LENGTH = 4;
 const DEFAULT_MAX_FRAME_LENGTH = 4 * 1024 * 1024; // 4 MiB
@@ -45,6 +45,8 @@ export interface BatchFramerStats {
   totalFrames: number;
   totalFlushes: number;
   totalBytes: number;
+  /** Bytes returned to the queue after a partial write, included in totalBytes. */
+  requeuedBytes: number;
   pendingFrames: number;
   pendingBytes: number;
   maxPendingFrames: number;
@@ -80,6 +82,8 @@ export interface BatchFramerOptions {
   maxBuffersPerFlush?: number;
   /** Maximum bytes to send per writev flush (default: env or 64 KiB) */
   maxBytesPerFlush?: number;
+  /** Experimental socket headroom and slow-drain target. Off by default. */
+  socketByteBudget?: boolean;
   /** Optional flush handler for non-socket transports */
   flushHandler?: (buffers: Buffer[]) => number;
 }
@@ -99,6 +103,9 @@ interface RingSlot {
 export class BatchFramer extends TypedEventEmitter<BatchFramerEvents> {
   private readonly maxFrameLength: number;
   private batchSize: number;
+  private readonly socketByteBudget: boolean;
+  private blockedAt?: number;
+  private cautiousBatches = 0;
   private readonly enableWritev: boolean;
   private flushIntervalMs: number;
   private maxBuffersPerFlush: number;
@@ -130,6 +137,7 @@ export class BatchFramer extends TypedEventEmitter<BatchFramerEvents> {
   private totalFrames = 0;
   private totalFlushes = 0;
   private totalBytes = 0;
+  private requeuedBytes = 0;
   private lastFlushTimestamp?: number;
   private backpressureEvents = 0;
   private lastBackpressureBytes?: number;
@@ -146,7 +154,21 @@ export class BatchFramer extends TypedEventEmitter<BatchFramerEvents> {
   private copyAllocations = 0;
   private copyAllocatedBytes = 0;
 
-  private computeFlushCut(buffers: Buffer[]): { cut: number; bytes: number } {
+  // Stop after the frame that reaches the writable threshold. A frame
+  // cannot be split, and the controller's existing byte cap still applies.
+  private socketTarget(): number {
+    if (!this.socketByteBudget || !this.socket || this.flushHandler)
+      return Infinity;
+    const high = this.socket.writableHighWaterMark;
+    if (!Number.isFinite(high) || high <= 0) return Infinity;
+    const target = this.cautiousBatches > 0 ? high / 2 : high;
+    return Math.max(1, target - (this.socket.writableLength || 0));
+  }
+
+  private computeFlushCut(
+    buffers: Buffer[],
+    target = this.socketTarget(),
+  ): { cut: number; bytes: number } {
     if (buffers.length === 0) return { cut: 0, bytes: 0 };
     let count = 0;
     let bytes = 0;
@@ -154,6 +176,7 @@ export class BatchFramer extends TypedEventEmitter<BatchFramerEvents> {
     while (cut < buffers.length) {
       const next = buffers[cut];
       if (
+        bytes >= target ||
         count >= this.maxBuffersPerFlush ||
         bytes + next.length > this.maxBytesPerFlush
       ) {
@@ -182,6 +205,7 @@ export class BatchFramer extends TypedEventEmitter<BatchFramerEvents> {
     super();
     this.maxFrameLength = options?.maxFrameLength ?? DEFAULT_MAX_FRAME_LENGTH;
     this.batchSize = options?.batchSize ?? DEFAULT_BATCH_SIZE;
+    this.socketByteBudget = options?.socketByteBudget ?? false;
     this.enableWritev = options?.enableWritev ?? true;
     this.flushIntervalMs =
       options?.flushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS;
@@ -204,10 +228,18 @@ export class BatchFramer extends TypedEventEmitter<BatchFramerEvents> {
    * Update flush caps (buffers / bytes) at runtime, primarily for tuning/benching.
    */
   setFlushCaps(maxBuffersPerFlush?: number, maxBytesPerFlush?: number): void {
-    if (typeof maxBuffersPerFlush === "number" && Number.isFinite(maxBuffersPerFlush) && maxBuffersPerFlush > 0) {
+    if (
+      typeof maxBuffersPerFlush === "number" &&
+      Number.isFinite(maxBuffersPerFlush) &&
+      maxBuffersPerFlush > 0
+    ) {
       this.maxBuffersPerFlush = maxBuffersPerFlush;
     }
-    if (typeof maxBytesPerFlush === "number" && Number.isFinite(maxBytesPerFlush) && maxBytesPerFlush > 0) {
+    if (
+      typeof maxBytesPerFlush === "number" &&
+      Number.isFinite(maxBytesPerFlush) &&
+      maxBytesPerFlush > 0
+    ) {
       this.maxBytesPerFlush = maxBytesPerFlush;
     }
   }
@@ -216,10 +248,18 @@ export class BatchFramer extends TypedEventEmitter<BatchFramerEvents> {
    * Update batch sizing and flush interval at runtime (bench-only).
    */
   setBatchTiming(batchSize?: number, flushIntervalMs?: number): void {
-    if (typeof batchSize === "number" && Number.isFinite(batchSize) && batchSize > 0) {
+    if (
+      typeof batchSize === "number" &&
+      Number.isFinite(batchSize) &&
+      batchSize > 0
+    ) {
       this.batchSize = batchSize;
     }
-    if (typeof flushIntervalMs === "number" && Number.isFinite(flushIntervalMs) && flushIntervalMs >= 0) {
+    if (
+      typeof flushIntervalMs === "number" &&
+      Number.isFinite(flushIntervalMs) &&
+      flushIntervalMs >= 0
+    ) {
       this.flushIntervalMs = flushIntervalMs;
     }
   }
@@ -238,8 +278,14 @@ export class BatchFramer extends TypedEventEmitter<BatchFramerEvents> {
     if (this.socket && this.drainListener) {
       this.socket.off("drain", this.drainListener);
     }
+    this.cautiousBatches = 0;
+    this.blockedAt = undefined;
     this.socket = socket;
     this.drainListener = () => {
+      if (this.blockedAt !== undefined) {
+        if (performance.now() - this.blockedAt >= 8) this.cautiousBatches = 8;
+        this.blockedAt = undefined;
+      }
       this.draining = false;
       this.emit("drain", undefined as never);
       void this.flushBatch();
@@ -297,7 +343,10 @@ export class BatchFramer extends TypedEventEmitter<BatchFramerEvents> {
     this.outBatch.push(framed);
     this.outBatchBytes += framed.length;
     this.totalFrames += 1;
-    this.maxPendingFrames = Math.max(this.maxPendingFrames, this.outBatch.length);
+    this.maxPendingFrames = Math.max(
+      this.maxPendingFrames,
+      this.outBatch.length,
+    );
     this.maxPendingBytes = Math.max(this.maxPendingBytes, this.outBatchBytes);
 
     if (this.outBatch.length >= this.batchSize) {
@@ -338,12 +387,14 @@ export class BatchFramer extends TypedEventEmitter<BatchFramerEvents> {
     let flushBuffers = buffers;
     let flushSlotIndices = slotIndices;
     let flushBytes = totalBytes;
+    const target = this.socketTarget();
 
     if (
       buffers.length > this.maxBuffersPerFlush ||
+      totalBytes > target ||
       totalBytes > this.maxBytesPerFlush
     ) {
-      const { cut, bytes } = this.computeFlushCut(buffers);
+      const { cut, bytes } = this.computeFlushCut(buffers, target);
       flushBuffers = buffers.slice(0, cut);
       flushSlotIndices = slotIndices.slice(0, cut);
       flushBytes = bytes;
@@ -352,7 +403,11 @@ export class BatchFramer extends TypedEventEmitter<BatchFramerEvents> {
       this.outBatchBytes = Math.max(0, totalBytes - bytes);
     }
 
-    this.emit("flush", { bufferCount: flushBuffers.length, totalBytes: flushBytes });
+    if (this.cautiousBatches > 0) this.cautiousBatches--;
+    this.emit("flush", {
+      bufferCount: flushBuffers.length,
+      totalBytes: flushBytes,
+    });
     this.totalFlushes += 1;
     this.totalBytes += flushBytes;
     this.lastFlushTimestamp = Date.now();
@@ -380,37 +435,11 @@ export class BatchFramer extends TypedEventEmitter<BatchFramerEvents> {
     }
 
     try {
-      if (this.enableWritev && flushBuffers.length > 1) {
-        // chunk by caps (buffers and bytes) to avoid overruns/backpressure storms
-        let idx = 0;
-        while (idx < flushBuffers.length) {
-          let count = 0;
-          let bytes = 0;
-          const chunk: Buffer[] = [];
-          const chunkIndices: number[] = [];
-          while (idx < flushBuffers.length) {
-            const next = flushBuffers[idx];
-            const nextBytes = bytes + next.length;
-            if (
-              count >= this.maxBuffersPerFlush ||
-              nextBytes > this.maxBytesPerFlush
-            ) {
-              break;
-            }
-            chunk.push(next);
-            chunkIndices.push(flushSlotIndices[idx]);
-            bytes = nextBytes;
-            count += 1;
-            idx += 1;
-          }
-          // safety: ensure progress even if a single buffer exceeds cap
-          if (chunk.length === 0) {
-            chunk.push(flushBuffers[idx]);
-            chunkIndices.push(flushSlotIndices[idx]);
-            idx += 1;
-          }
-          await this.writevBatch(chunk, chunkIndices);
-        }
+      if (flushBuffers.length > 1) {
+        // This batch was already cut to the caps before emitting "flush".
+        // A listener may retune the next batch. Splitting again here could let
+        // the drain handler send newer frames ahead of the second chunk.
+        await this.writevBatch(flushBuffers, flushSlotIndices);
       } else {
         await this.writeBuffer(flushBuffers[0]);
       }
@@ -418,7 +447,11 @@ export class BatchFramer extends TypedEventEmitter<BatchFramerEvents> {
       this.releaseSlots(flushSlotIndices);
     }
 
-    if (this.outBatch.length > 0 && !this.flushTimer && this.flushIntervalMs >= 0) {
+    if (
+      this.outBatch.length > 0 &&
+      !this.flushTimer &&
+      this.flushIntervalMs >= 0
+    ) {
       this.flushTimer = setTimeout(() => {
         this.flushTimer = undefined;
         void this.flushBatch();
@@ -438,7 +471,7 @@ export class BatchFramer extends TypedEventEmitter<BatchFramerEvents> {
     return new Promise<void>((resolve, reject) => {
       const socket = this.socket!;
       const transport = socket as net.Socket & QWormholeSocketLike;
-      if (typeof transport.writev === "function") {
+      if (this.enableWritev && typeof transport.writev === "function") {
         const canWrite = transport.writev(buffers.map(chunk => ({ chunk })));
         if (!canWrite) {
           this.handleBackpressure(socket.writableLength ?? 0);
@@ -450,7 +483,7 @@ export class BatchFramer extends TypedEventEmitter<BatchFramerEvents> {
       }
 
       // Node.js socket.cork() + multiple writes + uncork() is effectively writev
-      socket.cork();
+      if (this.enableWritev) socket.cork();
       let bytesWritten = 0;
       for (let idx = 0; idx < buffers.length; idx += 1) {
         const buf = buffers[idx];
@@ -465,7 +498,7 @@ export class BatchFramer extends TypedEventEmitter<BatchFramerEvents> {
         }
       }
       // Use queueMicrotask to ensure uncork happens after all writes are queued
-      queueMicrotask(() => socket.uncork());
+      if (this.enableWritev) queueMicrotask(() => socket.uncork());
 
       if (this.draining) {
         this.waitForSocketDrain(socket, resolve, reject);
@@ -500,6 +533,7 @@ export class BatchFramer extends TypedEventEmitter<BatchFramerEvents> {
       this.backpressureEvents += 1;
       this.lastBackpressureTimestamp = Date.now();
       this.lastBackpressureBytes = queuedBytes;
+      if (this.socketByteBudget) this.blockedAt = performance.now();
       this.draining = true;
       this.emit("backpressure", { queuedBytes });
       return;
@@ -577,7 +611,7 @@ export class BatchFramer extends TypedEventEmitter<BatchFramerEvents> {
 
     const onDrain = () => {
       cleanup();
-      this.draining = false;
+      // attachSocket's drain listener may already have started another blocked write.
       resolve();
     };
 
@@ -605,7 +639,10 @@ export class BatchFramer extends TypedEventEmitter<BatchFramerEvents> {
     } else {
       this.inBuffer = Buffer.concat([this.inBuffer, chunk]);
     }
-    this.maxInBufferBytes = Math.max(this.maxInBufferBytes, this.inBuffer.length);
+    this.maxInBufferBytes = Math.max(
+      this.maxInBufferBytes,
+      this.inBuffer.length,
+    );
 
     while (this.inBuffer.length >= HEADER_LENGTH) {
       const frameLength = this.inBuffer.readUInt32BE(0);
@@ -665,6 +702,7 @@ export class BatchFramer extends TypedEventEmitter<BatchFramerEvents> {
       totalFrames: this.totalFrames,
       totalFlushes: this.totalFlushes,
       totalBytes: this.totalBytes,
+      requeuedBytes: this.requeuedBytes,
       pendingFrames: this.outBatch.length,
       pendingBytes: this.outBatchBytes,
       maxPendingFrames: this.maxPendingFrames,
@@ -690,6 +728,7 @@ export class BatchFramer extends TypedEventEmitter<BatchFramerEvents> {
     this.totalFrames = 0;
     this.totalFlushes = 0;
     this.totalBytes = 0;
+    this.requeuedBytes = 0;
     this.lastFlushTimestamp = undefined;
     this.backpressureEvents = 0;
     this.lastBackpressureBytes = undefined;
@@ -733,7 +772,9 @@ export class BatchFramer extends TypedEventEmitter<BatchFramerEvents> {
    * Check if the framer has a connected socket for flushing
    */
   get canFlush(): boolean {
-    return Boolean(this.flushHandler || (this.socket && !this.socket.destroyed));
+    return Boolean(
+      this.flushHandler || (this.socket && !this.socket.destroyed),
+    );
   }
 
   /**
@@ -816,14 +857,22 @@ export class BatchFramer extends TypedEventEmitter<BatchFramerEvents> {
     const remainderBytes = remaining.reduce((sum, buf) => sum + buf.length, 0);
 
     this.outBatch = remaining.concat(existingBuffers);
+    this.requeuedBytes += remainderBytes;
     this.outBatchBytes = remainderBytes + existingBytes;
     this.outBatchSlotIndices = remainingSlots.concat(existingSlots);
-    this.maxPendingFrames = Math.max(this.maxPendingFrames, this.outBatch.length);
+    this.maxPendingFrames = Math.max(
+      this.maxPendingFrames,
+      this.outBatch.length,
+    );
     this.maxPendingBytes = Math.max(this.maxPendingBytes, this.outBatchBytes);
-    this.backpressureEvents += 1;
-    this.lastBackpressureTimestamp = Date.now();
-    this.lastBackpressureBytes = this.outBatchBytes;
-    this.emit("backpressure", { queuedBytes: this.outBatchBytes });
+    // A socket write returning false already signalled this pressure episode.
+    // A partial custom-handler write still needs its own notification.
+    if (!this.draining) {
+      this.backpressureEvents += 1;
+      this.lastBackpressureTimestamp = Date.now();
+      this.lastBackpressureBytes = this.outBatchBytes;
+      this.emit("backpressure", { queuedBytes: this.outBatchBytes });
+    }
     if (!this.flushTimer && this.flushIntervalMs > 0) {
       this.flushTimer = setTimeout(() => {
         this.flushTimer = undefined;

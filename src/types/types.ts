@@ -223,6 +223,8 @@ export interface QWormholeCommonOptions<TMessage = unknown> {
    * Enable FlowController fast path (BatchFramer-driven when safe).
    */
   flowFastPath?: boolean;
+  /** Opt in to socket headroom targeting for outbound length-prefixed TCP batches. */
+  socketByteBudget?: boolean;
   /**
    * Optional protocol version string to send/expect during handshake.
    */

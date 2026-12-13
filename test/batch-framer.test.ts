@@ -1,6 +1,7 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { BatchFramer, createBatchFramer } from "../src/core/batch-framer";
+import { EventEmitter } from "node:events";
 import net from "node:net";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { BatchFramer, createBatchFramer } from "../src/core/batch-framer";
 
 describe("BatchFramer", () => {
   let framer: BatchFramer;
@@ -93,6 +94,40 @@ describe("BatchFramer", () => {
   });
 
   describe("batch operations", () => {
+    it.each([true, false])(
+      "delivers all frames in order with enableWritev=%s",
+      async enableWritev => {
+        const sender = new BatchFramer({
+          enableWritev,
+          batchSize: 16,
+          flushIntervalMs: 0,
+        });
+        const receiver = new BatchFramer();
+        const messages: string[] = [];
+        receiver.on("message", message => messages.push(message.toString()));
+        const socket = Object.assign(new EventEmitter(), {
+          destroyed: false,
+          cork() {},
+          uncork() {},
+          write(frame: Buffer) {
+            receiver.push(frame);
+            return true;
+          },
+          writev(frames: Array<{ chunk: Buffer }>) {
+            for (const { chunk } of frames) receiver.push(chunk);
+            return true;
+          },
+        });
+        sender.attachSocket(socket as unknown as net.Socket);
+        for (const message of ["one", "two", "three"])
+          sender.encodeToBatch(Buffer.from(message));
+        await sender.flushBatch();
+        expect(messages).toEqual(["one", "two", "three"]);
+        sender.detachSocket();
+        receiver.reset();
+      },
+    );
+
     it("queues frames for batching", () => {
       const payload = Buffer.from("batch me");
       framer.encodeToBatch(payload);
@@ -182,4 +217,166 @@ describe("BatchFramer", () => {
       expect(mockSocket.write).toHaveBeenCalled();
     });
   });
+});
+
+describe("mid-flush pressure", () => {
+  function blockedOnce(blocks = 1, enableWritev = true) {
+    const framer = new BatchFramer({
+      batchSize: 16,
+      flushIntervalMs: 0,
+      enableWritev,
+    });
+    const written: number[] = [];
+    const socket = Object.assign(new EventEmitter(), {
+      destroyed: false,
+      writableLength: 5,
+      cork() {},
+      uncork() {},
+      write(frame: Buffer) {
+        written.push(frame[4]);
+        return written.length > blocks;
+      },
+    });
+    framer.attachSocket(socket as unknown as net.Socket);
+    for (const n of [1, 2, 3]) framer.encodeToBatch(Buffer.from([n]));
+    return { framer, socket, written };
+  }
+
+  it("preserves non-vector order across backpressure and newer frames", async () => {
+    const { framer, socket, written } = blockedOnce(1, false);
+    const pending = framer.flushBatch();
+    framer.encodeToBatch(Buffer.from([4]));
+    expect(written).toEqual([1]);
+    socket.emit("drain");
+    await pending;
+    await framer.flushBatch();
+    expect(written).toEqual([1, 2, 3, 4]);
+    framer.detachSocket();
+  });
+
+  it("applies cap changes to the next batch without overtaking queued frames", async () => {
+    const { framer, socket, written } = blockedOnce();
+    framer.on("flush", () => framer.setFlushCaps(2));
+    const pending = framer.flushBatch();
+    framer.encodeToBatch(Buffer.from([4]));
+    socket.emit("drain");
+    await pending;
+    await framer.flushBatch();
+    expect(written).toEqual([1, 2, 3, 4]);
+    framer.detachSocket();
+  });
+
+  it("keeps a second blocked write paused until its own drain", async () => {
+    const { framer, socket, written } = blockedOnce(2);
+    const first = framer.flushBatch();
+    socket.emit("drain");
+    await first;
+    const pending = framer.flushBatch();
+    expect(written).toEqual([1, 2]);
+    socket.emit("drain");
+    await pending;
+    expect(written).toEqual([1, 2, 3]);
+    expect(framer.getStats().backpressureEvents).toBe(2);
+    framer.detachSocket();
+  });
+
+  it("retains pressure reporting for partial custom writes", async () => {
+    const framer = new BatchFramer({ flushIntervalMs: 0 });
+    const pressure = vi.fn();
+    framer.on("backpressure", pressure);
+    framer.setFlushHandler(() => 5);
+    framer.encodeToBatch(Buffer.from([1]));
+    framer.encodeToBatch(Buffer.from([2]));
+    await framer.flushBatch();
+    expect(pressure).toHaveBeenCalledWith({ queuedBytes: 5 });
+    expect(framer.getStats().requeuedBytes).toBe(5);
+    await framer.flushBatch();
+    expect(framer.pendingBatchBytes).toBe(0);
+    framer.reset();
+  });
+
+  it("signals a blocked write once even when it requeues a remainder", async () => {
+    const { framer, socket, written } = blockedOnce();
+    const pressure = vi.fn();
+    framer.on("backpressure", pressure);
+    const pending = framer.flushBatch();
+    socket.emit("drain");
+    await pending;
+    expect(written).toEqual([1, 2, 3]);
+    expect(pressure).toHaveBeenCalledTimes(1);
+    expect(framer.getStats().backpressureEvents).toBe(1);
+    framer.detachSocket();
+  });
+});
+
+describe("socket byte budget", () => {
+  function fixture(enabled = true) {
+    const framer = new BatchFramer({
+      socketByteBudget: enabled,
+      batchSize: 64,
+      flushIntervalMs: 0,
+    });
+    const socket = Object.assign(new EventEmitter(), {
+      writableHighWaterMark: 100,
+      writableLength: 40,
+      destroyed: false,
+      cork() {},
+      uncork() {},
+      write: vi.fn(() => true),
+    });
+    framer.attachSocket(socket as unknown as net.Socket);
+    return { socket, framer };
+  }
+
+  it("accounts for headers and outstanding writes without splitting frames", async () => {
+    const { framer } = fixture();
+    const sizes: number[] = [];
+    framer.on("flush", e => sizes.push(e.totalBytes));
+    for (const n of [24, 32, 160]) framer.encodeToBatch(Buffer.alloc(n));
+    expect(framer.getFlushPreview()).toEqual({
+      bufferCount: 2,
+      totalBytes: 64,
+    });
+    await framer.flushBatch();
+    await framer.flushBatch();
+    expect(sizes).toEqual([64, 164]);
+    framer.detachSocket();
+  });
+
+  it("keeps configured caps and respects opt-out", () => {
+    for (const enabled of [true, false]) {
+      const { framer } = fixture(enabled);
+      for (let i = 0; i < 5; i++) framer.encodeToBatch(Buffer.alloc(21));
+      expect(framer.getFlushPreview().bufferCount).toBe(enabled ? 3 : 5);
+      framer.setFlushCaps(4, 50);
+      expect(framer.getFlushPreview().bufferCount).toBe(2);
+      framer.detachSocket();
+    }
+  });
+
+  it.each([1, 10])(
+    "restores the full target after a %i ms drain",
+    async delay => {
+      const { framer, socket } = fixture();
+      const now = vi.spyOn(performance, "now").mockReturnValue(10);
+      try {
+        socket.writableLength = 0;
+        socket.write.mockReturnValueOnce(false);
+        framer.encodeToBatch(Buffer.alloc(96));
+        const blocked = framer.flushBatch();
+        now.mockReturnValue(10 + delay);
+        socket.emit("drain");
+        await blocked;
+        for (let i = 0; i < 36; i++) framer.encodeToBatch(Buffer.alloc(21));
+        for (let i = 0; i < 8; i++) {
+          expect(framer.getFlushPreview().bufferCount).toBe(delay >= 8 ? 2 : 4);
+          await framer.flushBatch();
+        }
+        expect(framer.getFlushPreview().bufferCount).toBe(4);
+      } finally {
+        now.mockRestore();
+        framer.detachSocket();
+      }
+    },
+  );
 });
